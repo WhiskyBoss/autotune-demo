@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="zh-Hant"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Autotune Demo — 音高偵測與修正示範</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:#12101c;color:#ece9f7}
+header,main,footer{max-width:1020px;margin:auto;padding:16px}h1{margin:4px 0}.sub{color:#b3acd0;line-height:1.65}
+main{display:grid;gap:14px;padding-top:0}.card{background:#1d1a2e;border:1px solid #38315c;border-radius:14px;padding:14px}
+.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center}button,select,input{font:inherit}
+button{background:#4a3a8c;color:#fff;border:1px solid #6a56c4;border-radius:9px;padding:8px 12px;cursor:pointer}
+button:hover{background:#c44a8c;border-color:#c44a8c}button.danger{background:#6e2a3a}
+select{background:#141126;color:#fff;border:1px solid #6a56c4;border-radius:8px;padding:7px}
+label{font-size:.88rem;color:#cfc9ea}input[type=range]{accent-color:#c44a8c}
+.big{font-size:2.2rem;font-weight:700}.privacy{background:#2a2113;border:1px solid #a97c2f;border-radius:10px;padding:10px 12px;line-height:1.65}
+canvas{width:100%;height:210px;background:#0c0a18;border-radius:10px;display:block}
+.meter{height:14px;background:#0c0a18;border-radius:7px;position:relative;overflow:hidden}
+.meter i{position:absolute;top:0;bottom:0;width:4px;background:#ff5fa2;left:50%}
+footer{color:#948db5;font-size:.82rem;line-height:1.7}
+</style></head><body>
+<header><h1>🎤 Autotune Demo</h1>
+<p class="sub">以 YIN 風格差異函數偵測音高，將跑調的示範旋律吸附（snap）到所選音階，並以 granular 時間域移調播放修正結果。Retune speed 越快，修正越「機器人感」；越慢則越自然地滑向目標音。</p></header>
+<main>
+<section class="card"><h2>示範旋律（免麥克風）</h2>
+<div class="row">
+<label>旋律 <select id="melody"></select></label>
+<label>調根音 <select id="root"></select></label>
+<label>音階 <select id="scale"></select></label>
+<label>Retune 速度 <input id="retune" type="range" min="0" max="500" step="5" value="60" style="width:130px"> <output id="retuneOut">60 ms</output></label>
+<label>修正強度 <input id="amount" type="range" min="0" max="100" step="1" value="100" style="width:100px"> <output id="amountOut">100%</output></label>
+</div>
+<div class="row" style="margin-top:10px">
+<button id="analyze">分析音高軌跡</button>
+<button id="playOrig">▶ 播放原始（跑調）</button>
+<button id="playCorr">▶ 播放修正後</button>
+<button id="stopPlay" class="danger">停止播放</button>
+</div>
+<p id="stats" class="sub">尚未分析。</p>
+<canvas id="trace" width="960" height="240"></canvas>
+<p class="sub">粉紅＝偵測到的原始音高，青色＝吸附到音階並經 retune 平滑後的目標音高（縱軸為 MIDI 音高，橫線為半音）。</p>
+</section>
+
+<section class="card"><h2>麥克風即時偵測（選用）</h2>
+<div class="privacy">🔒 <strong>隱私說明：</strong>麥克風只有在你親自按下下方按鈕、並在瀏覽器授權後才會開啟。聲音只在本機瀏覽器內即時分析音高，<strong>不會錄音、不會上傳、不會離開你的裝置</strong>。隨時可按「關閉麥克風」停止所有音軌。不開啟麥克風也能完整使用上方示範旋律。</div>
+<div class="row" style="margin-top:10px">
+<button id="micOn">🎙️ 開啟麥克風偵測</button>
+<button id="micOff" class="danger" disabled>關閉麥克風</button>
+<label><input type="checkbox" id="follow"> 以合成音跟隨修正後音高（監聽示意）</label>
+</div>
+<p><span class="big" id="micNote">—</span> <span id="micInfo" class="sub">麥克風未開啟</span></p>
+<div class="meter"><i id="centsNeedle"></i></div>
+<p class="sub">指針：相對最近半音的偏差（左 -50 cents、右 +50 cents）。</p>
+</section>
+</main>
+<footer>免責聲明：本頁為非營利教育／資訊用途的 DSP 示範。簡化說明：音高偵測為單音 YIN 風格演算法（不支援和聲／複音）；移調為 granular 時間域方法，會有輕微顆粒感且不保留人聲共振峰（formant），與商業 Autotune 的品質與延遲不同；麥克風模式僅偵測音高並可選擇以合成音跟隨，並非即時人聲變調輸出。所有運算皆在本機完成，音訊不會上傳。</footer>
+<script>
+'use strict';
+/* ---------- 純 DSP / 邏輯 ---------- */
+const NOTE_NAMES=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+const midiToFreq=m=>440*Math.pow(2,(m-69)/12);
+const freqToMidi=f=>69+12*Math.log2(f/440);
+const noteName=m=>NOTE_NAMES[((Math.round(m)%12)+12)%12]+(Math.floor(Math.round(m)/12)-1);
+const centsBetween=(f,ref)=>1200*Math.log2(f/ref);
+const SCALES={
+ '大調 Major':[0,2,4,5,7,9,11],'自然小調 Minor':[0,2,3,5,7,8,10],
+ '五聲音階 Pentatonic':[0,2,4,7,9],'藍調 Blues':[0,3,5,6,7,10],'半音階 Chromatic':[0,1,2,3,4,5,6,7,8,9,10,11]};
+function snapToScale(midi,root,scaleName){
+  const iv=SCALES[scaleName]||SCALES['半音階 Chromatic'];
+  let best=null,bd=1e9;
+  for(let m=Math.floor(midi)-12;m<=Math.ceil(midi)+12;m++){
+    const pc=((m-root)%12+12)%12; if(!iv.includes(pc))continue;
+    const d=Math.abs(m-midi); if(d<bd){bd=d;best=m;}
+  }
+  return best;
+}
+function correctMidi(midi,root,scaleName,amount){ // amount 0..1
+  const target=snapToScale(midi,root,scaleName);
+  return midi+(target-midi)*Math.min(1,Math.max(0,amount));
+}
+// retune 平滑：retuneMs 為時間常數；0 = 立即吸附
+function smoothStep(prev,target,retuneMs,dtSec){
+  if(retuneMs<=0)return target;
+  const alpha=1-Math.exp(-dtSec/(retuneMs/1000));
+  return prev+(target-prev)*alpha;
+}
+function yinDifference(buf,tauMax){
+  const n=buf.length,d=new Float64Array(tauMax+1);
+  for(let tau=1;tau<=tauMax;tau++){let s=0;const lim=Math.min(n-tau,1024); // YIN 積分窗上限，兼顧速度
+    for(let i=0;i<lim;i++){const diff=buf[i]-buf[i+tau];s+=diff*diff;}
+    d[tau]=s;}
+  return d;
+}
+function detectPitch(buf,sampleRate,opts){
+  const {minFreq=65,maxFreq=1100,threshold=0.15}=(opts||{});
+  const n=buf.length; let rms=0; for(let i=0;i<n;i++)rms+=buf[i]*buf[i];
+  rms=Math.sqrt(rms/Math.max(1,n));
+  if(rms<0.01)return{freq:0,clarity:0,rms,midi:null};
+  const tauMax=Math.min(n-2,Math.floor(sampleRate/minFreq));
+  const tauMin=Math.max(2,Math.floor(sampleRate/maxFreq));
+  const d=yinDifference(buf,tauMax);
+  // CMNDF 累積平均正規化
+  const cmnd=new Float64Array(tauMax+1); cmnd[0]=1; let run=0;
+  for(let tau=1;tau<=tauMax;tau++){run+=d[tau];cmnd[tau]=run>0?d[tau]*tau/run:1;}
+  let tau=-1;
+  for(let t=tauMin;t<=tauMax;t++){
+    if(cmnd[t]<threshold){ while(t+1<=tauMax&&cmnd[t+1]<cmnd[t])t++; tau=t; break; }
+  }
+  if(tau<0){ // 退而求其次：取最小值（clarity 低）
+    let best=1e18; for(let t=tauMin;t<=tauMax;t++)if(cmnd[t]<best){best=cmnd[t];tau=t;}
+    if(best>0.6)return{freq:0,clarity:1-best,rms,midi:null};
+  }
+  // 拋物線內插
+  let shift=0;
+  if(tau>0&&tau<tauMax){const a=cmnd[tau-1],b=cmnd[tau],c=cmnd[tau+1];
+    const den=a-2*b+c; if(den!==0)shift=0.5*(a-c)/den;}
+  const freq=sampleRate/(tau+shift);
+  return{freq,clarity:Math.max(0,Math.min(1,1-cmnd[tau])),rms,midi:freqToMidi(freq)};
+}
+function autocorrelation(buf,tau){let s=0;for(let i=0;i+tau<buf.length;i++)s+=buf[i]*buf[i+tau];return s;}
+/* granular 時間域移調：ratioFn(i)->倍率；長度不變 */
+function pitchShift(samples,ratio,sampleRate){
+  const fn=typeof ratio==='function'?ratio:()=>ratio;
+  const N=samples.length,out=new Float32Array(N),win=new Float32Array(N);
+  const grain=2048,hop=512;
+  for(let start=-grain;start<N;start+=hop){
+    const center=start+grain/2, r=fn(Math.max(0,Math.min(N-1,center)));
+    for(let i=0;i<grain;i++){
+      const pos=start+i; if(pos<0||pos>=N)continue;
+      const src=center+(i-grain/2)*r;
+      const i0=Math.floor(src),frac=src-i0;
+      if(i0<0||i0+1>=N)continue;
+      const w=0.5-0.5*Math.cos(2*Math.PI*i/grain);
+      out[pos]+=(samples[i0]*(1-frac)+samples[i0+1]*frac)*w; win[pos]+=w;
+    }
+  }
+  for(let i=0;i<N;i++)if(win[i]>0.2)out[i]/=win[i];
+  return out;
+}
+/* 示範旋律：目標音 + 故意跑調 cents + 顫音 */
+const MELODIES={
+ '跑調小星星':[[60,-45],[60,38],[67,-52],[67,30],[69,-40],[69,55],[67,-25],[65,42],[65,-35],[64,28],[64,-48],[62,36],[62,-30],[60,20]],
+ '滑音練習':[[57,-60],[59,45],[60,-35],[62,50],[64,-55],[65,30],[67,-40],[69,45],[67,-20],[64,25],[62,-35],[60,15]],
+ '高音挑戰':[[72,-50],[71,40],[69,-45],[67,35],[69,-30],[72,55],[74,-60],[72,25],[69,-20],[67,10]],
+};
+function generateMelody(name,sampleRate,noteDur){
+  sampleRate=sampleRate||44100; noteDur=noteDur||0.42;
+  const notes=MELODIES[name]||MELODIES['跑調小星星'];
+  const per=Math.round(noteDur*sampleRate),gap=Math.round(0.04*sampleRate);
+  const out=new Float32Array(notes.length*(per+gap));
+  let phase=0;
+  notes.forEach(([midi,cents],idx)=>{
+    const f=midiToFreq(midi)*Math.pow(2,cents/1200),start=idx*(per+gap);
+    for(let i=0;i<per;i++){
+      const t=i/sampleRate, vib=1+0.004*Math.sin(2*Math.PI*5.5*t)*Math.min(1,t*4);
+      phase+=2*Math.PI*f*vib/sampleRate;
+      const env=Math.min(1,i/(0.02*sampleRate))*Math.min(1,(per-i)/(0.05*sampleRate));
+      out[start+i]=env*0.55*(Math.sin(phase)+0.35*Math.sin(2*phase)+0.15*Math.sin(3*phase))/1.5;
+    }
+  });
+  return{samples:out,sampleRate,notes:notes.map(([midi,cents],i)=>({midi,cents,start:i*(noteDur+0.04),dur:noteDur}))};
+}
+function analyzeBuffer(samples,sampleRate,opts){
+  const {root=0,scale='大調 Major',retuneMs=60,amount=1}=(opts||{});
+  const frame=2048,hop=1024,frames=[]; let smoothed=null;
+  for(let start=0;start+frame<=samples.length;start+=hop){
+    const seg=samples.subarray(start,start+frame);
+    const det=detectPitch(seg,sampleRate);
+    let corrected=null,ratio=1;
+    if(det.midi!==null&&det.clarity>0.7){
+      const target=correctMidi(det.midi,root,scale,amount);
+      smoothed=smoothed===null?target:smoothStep(smoothed,target,retuneMs,hop/sampleRate);
+      corrected=smoothed; ratio=Math.pow(2,(corrected-det.midi)/12);
+    } else smoothed=null;
+    frames.push({t:start/sampleRate,freq:det.freq,midi:det.midi,clarity:det.clarity,corrected,ratio});
+  }
+  return frames;
+}
+function correctionStats(frames,root,scale){
+  let before=0,after=0,n=0;
+  for(const f of frames){ if(f.midi===null||f.corrected===null)continue;
+    const target=snapToScale(f.midi,root,scale);
+    before+=Math.abs(f.midi-target); after+=Math.abs(f.corrected-target); n++; }
+  return n?{frames:n,meanErrBefore:before/n*100,meanErrAfter:after/n*100}:{frames:0,meanErrBefore:0,meanErrAfter:0};
+}
+function correctedBuffer(samples,sampleRate,opts){
+  const frames=analyzeBuffer(samples,sampleRate,opts);
+  const hop=1024;
+  const shifted=pitchShift(samples,i=>{
+    const f=frames[Math.min(frames.length-1,Math.floor(i/hop))];
+    return f?f.ratio:1;
+  },sampleRate);
+  return{samples:shifted,frames};
+}
+/* ---------- UI / 播放 / 麥克風 ---------- */
+const $=id=>document.getElementById(id);
+const state={melody:Object.keys(MELODIES)[0],root:0,scale:'大調 Major',retuneMs:60,amount:1,frames:[],micStream:null};
+let actx=null,currentSource=null,followOsc=null,followGain=null,micRAF=null;
+function ensureAudio(){ if(actx){if(actx.resume)actx.resume();return actx;}
+  const AC=window.AudioContext||window.webkitAudioContext; if(!AC)return null; actx=new AC(); return actx; }
+function opts(){return{root:state.root,scale:state.scale,retuneMs:state.retuneMs,amount:state.amount};}
+function playSamples(samples,sr){
+  const ctx=ensureAudio(); if(!ctx)return false; stopPlay();
+  const buf=ctx.createBuffer(1,samples.length,sr); buf.getChannelData(0).set(samples);
+  currentSource=ctx.createBufferSource(); currentSource.buffer=buf;
+  const g=ctx.createGain(); g.gain.value=0.9;
+  currentSource.connect(g); g.connect(ctx.destination); currentSource.start();
+  return true;
+}
+function stopPlay(){ if(currentSource){try{currentSource.stop();}catch(e){} currentSource=null;} }
+function analyze(){
+  const {samples,sampleRate}=generateMelody(state.melody,44100);
+  state.frames=analyzeBuffer(samples,sampleRate,opts());
+  const st=correctionStats(state.frames,state.root,state.scale);
+  $('stats').textContent='分析 '+st.frames+' 個有音高幀：平均偏離音階目標由 '+st.meanErrBefore.toFixed(0)+
+    ' cents 降至 '+st.meanErrAfter.toFixed(0)+' cents（retune '+state.retuneMs+' ms、強度 '+Math.round(state.amount*100)+'%）。';
+  drawTrace(); return state.frames;
+}
+function drawTrace(){
+  const cv=$('trace'); if(!cv||!cv.getContext)return; const g=cv.getContext('2d'); if(!g)return;
+  const W=cv.width,H=cv.height; g.fillStyle='#0c0a18';g.fillRect(0,0,W,H);
+  const frames=state.frames; if(!frames.length)return;
+  let lo=127,hi=0; frames.forEach(f=>{if(f.midi){lo=Math.min(lo,f.midi);hi=Math.max(hi,f.midi);}});
+  lo=Math.floor(lo)-1;hi=Math.ceil(hi)+1; if(hi-lo<6)hi=lo+6;
+  const X=t=>t/frames[frames.length-1].t*(W-50)+40, Y=m=>H-24-(m-lo)/(hi-lo)*(H-48);
+  g.strokeStyle='#2c2750';g.fillStyle='#8f87b8';g.font='11px sans-serif';
+  for(let m=lo;m<=hi;m++){g.beginPath();g.moveTo(40,Y(m));g.lineTo(W-10,Y(m));g.stroke();
+    if([0,2,4,5,7,9,11].includes(((m%12)+12)%12))g.fillText(noteName(m),4,Y(m)+3);}
+  const line=(key,color)=>{g.strokeStyle=color;g.lineWidth=2;g.beginPath();let pen=false;
+    for(const f of frames){const v=f[key]; if(v===null||v===undefined){pen=false;continue;}
+      if(!pen){g.moveTo(X(f.t),Y(v));pen=true;}else g.lineTo(X(f.t),Y(v));} g.stroke();g.lineWidth=1;};
+  line('midi','#ff5fa2'); line('corrected','#2fd4c4');
+}
+async function micOn(){
+  // 僅由使用者點擊觸發；音訊只在本機分析，不錄音、不上傳
+  if(!navigator.mediaDevices||!navigator.mediaDevices.getUserMedia){
+    $('micInfo').textContent='此瀏覽器不支援麥克風存取（或非安全連線）。'; return false; }
+  try{
+    const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+    state.micStream=stream;
+    const ctx=ensureAudio(); const src=ctx.createMediaStreamSource(stream);
+    const analyser=ctx.createAnalyser(); analyser.fftSize=4096; src.connect(analyser);
+    const buf=new Float32Array(analyser.fftSize); let smoothed=null,last=performance.now();
+    $('micOn').disabled=true;$('micOff').disabled=false;
+    $('micInfo').textContent='偵測中（本機分析，未錄音、未上傳）…請唱一個長音。';
+    const tick=()=>{
+      if(!state.micStream)return;
+      analyser.getFloatTimeDomainData(buf);
+      const det=detectPitch(buf,ctx.sampleRate);
+      const now=performance.now(),dt=(now-last)/1000;last=now;
+      if(det.midi!==null&&det.clarity>0.75){
+        const target=correctMidi(det.midi,state.root,state.scale,state.amount);
+        smoothed=smoothed===null?target:smoothStep(smoothed,target,state.retuneMs,dt);
+        const cents=(det.midi-Math.round(det.midi))*100;
+        $('micNote').textContent=noteName(det.midi);
+        $('micInfo').textContent=det.freq.toFixed(1)+' Hz，偏差 '+(cents>=0?'+':'')+cents.toFixed(0)+
+          ' cents → 修正目標 '+noteName(smoothed)+'（'+midiToFreq(smoothed).toFixed(1)+' Hz），清晰度 '+(det.clarity*100).toFixed(0)+'%';
+        $('centsNeedle').style.left=(50+cents)+'%';
+        if($('follow').checked)followTone(midiToFreq(smoothed)); else followTone(0);
+      }else{ $('micNote').textContent='—'; $('micInfo').textContent='未偵測到穩定音高（請靠近麥克風唱長音）。'; followTone(0); smoothed=null; }
+      micRAF=requestAnimationFrame(tick);
+    };
+    tick(); return true;
+  }catch(e){ $('micInfo').textContent='麥克風授權被拒或失敗：'+e.message+'。示範旋律仍可正常使用。'; return false; }
+}
+function followTone(freq){
+  const ctx=ensureAudio(); if(!ctx)return;
+  if(!followOsc){followOsc=ctx.createOscillator();followOsc.type='sine';
+    followGain=ctx.createGain();followGain.gain.value=0;
+    followOsc.connect(followGain);followGain.connect(ctx.destination);followOsc.start();}
+  if(freq>0){followOsc.frequency.setTargetAtTime(freq,ctx.currentTime,0.03);
+    followGain.gain.setTargetAtTime(0.12,ctx.currentTime,0.05);}
+  else followGain.gain.setTargetAtTime(0,ctx.currentTime,0.05);
+}
+function micOff(){
+  if(state.micStream){state.micStream.getTracks().forEach(t=>t.stop());state.micStream=null;}
+  if(micRAF)cancelAnimationFrame(micRAF); followTone(0);
+  $('micOn').disabled=false;$('micOff').disabled=true;
+  $('micNote').textContent='—';$('micInfo').textContent='麥克風已關閉，所有音軌已停止。';
+  return true;
+}
+function buildUI(){
+  $('melody').innerHTML=Object.keys(MELODIES).map(n=>'<option>'+n+'</option>').join('');
+  $('root').innerHTML=NOTE_NAMES.map((n,i)=>'<option value="'+i+'">'+n+'</option>').join('');
+  $('scale').innerHTML=Object.keys(SCALES).map(n=>'<option>'+n+'</option>').join('');
+  $('melody').addEventListener('change',e=>{state.melody=e.target.value;analyze();});
+  $('root').addEventListener('change',e=>{state.root=+e.target.value;analyze();});
+  $('scale').addEventListener('change',e=>{state.scale=e.target.value;analyze();});
+  $('retune').addEventListener('input',e=>{state.retuneMs=+e.target.value;$('retuneOut').textContent=state.retuneMs+' ms';analyze();});
+  $('amount').addEventListener('input',e=>{state.amount=+e.target.value/100;$('amountOut').textContent=e.target.value+'%';analyze();});
+  $('analyze').addEventListener('click',analyze);
+  $('playOrig').addEventListener('click',()=>{const m=generateMelody(state.melody,44100);playSamples(m.samples,m.sampleRate);});
+  $('playCorr').addEventListener('click',()=>{const m=generateMelody(state.melody,44100);
+    const c=correctedBuffer(m.samples,m.sampleRate,opts());state.frames=c.frames;drawTrace();
+    playSamples(c.samples,m.sampleRate);});
+  $('stopPlay').addEventListener('click',stopPlay);
+  $('micOn').addEventListener('click',micOn);
+  $('micOff').addEventListener('click',micOff);
+  analyze();
+}
+buildUI(); // script 位於 body 結尾，DOM 已就緒
+window.__app={SCALES,MELODIES,state,midiToFreq,freqToMidi,noteName,centsBetween,snapToScale,correctMidi,
+  smoothStep,detectPitch,autocorrelation,pitchShift,generateMelody,analyzeBuffer,correctionStats,correctedBuffer,analyze,micOff};
+</script></body></html>
